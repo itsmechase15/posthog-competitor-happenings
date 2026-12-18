@@ -111,6 +111,12 @@ export interface StageInput {
    * taken from the same offset or the pair is two pictures of two places.
    */
   scrollY?: number;
+  /**
+   * And where the element that actually scrolls was, for a page that scrolls
+   * inside itself rather than scrolling the window. Zero when the window is
+   * the thing that scrolls.
+   */
+  scrollTop?: number;
 }
 
 export type StageOutcome =
@@ -118,6 +124,8 @@ export type StageOutcome =
       status: "ok";
       /** Where the window ended up, for the next shot to match. */
       scrollY: number;
+      /** And where the page's own scrolling element ended up, if it has one. */
+      scrollTop: number;
       /** How far the edited copy runs past the bottom of the window, in CSS pixels. */
       overflowBy: number;
     }
@@ -147,6 +155,7 @@ function stagePageEdit(input: StageInput): StageOutcome {
   const MARKER = "data-happenings-edit";
   const INSERTED = "data-happenings-inserted";
   const HIGHLIGHT = "data-happenings-highlight";
+  const SCROLLER = "data-happenings-scroller";
   const BLOCKS = "p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, dd";
   /** How far down the window the edited paragraph is parked. */
   const SCROLL_FRACTION = 0.25;
@@ -439,20 +448,84 @@ function stagePageEdit(input: StageInput): StageOutcome {
     }
   }
 
-  /** Park the paragraph a quarter of the way down the window. */
-  function place(element: HTMLElement): number {
-    const top = element.getBoundingClientRect().top + window.scrollY;
-    window.scrollTo(0, Math.max(0, Math.round(top - window.innerHeight * SCROLL_FRACTION)));
-    return window.scrollY;
+  /**
+   * The thing that actually scrolls the paragraph: the nearest ancestor with
+   * its own overflow, or the window when there is none.
+   *
+   * posthog.com puts the whole site inside a scrolling `div`, so the document
+   * is exactly one window tall and `window.scrollTo` moves nothing. A page
+   * edit a screen or ten below the fold then gets photographed twice at the
+   * top of the page, and the pair comes back as two identical PNGs with no
+   * mark anywhere in them – the edit was staged, off screen, where neither
+   * shot could see it. Whatever scrolls is what gets scrolled.
+   */
+  function scrollerFor(element: HTMLElement): HTMLElement | null {
+    for (let node = element.parentElement; node !== null; node = node.parentElement) {
+      if (node === document.body || node === document.documentElement) continue;
+      const overflow = window.getComputedStyle(node).overflowY;
+      const scrolls = overflow === "auto" || overflow === "scroll" || overflow === "overlay";
+      if (scrolls && node.scrollHeight > node.clientHeight + 1) return node;
+    }
+    return null;
   }
 
-  /** How far the edited copy runs past the bottom of the window. */
+  /** Where the page is parked, in whichever of the two things scrolls. */
+  function position(): { scrollY: number; scrollTop: number } {
+    const scroller = document.querySelector<HTMLElement>(`[${SCROLLER}]`);
+    return { scrollY: window.scrollY, scrollTop: scroller ? scroller.scrollTop : 0 };
+  }
+
+  /** Park the paragraph a quarter of the way down the window. */
+  function place(element: HTMLElement): { scrollY: number; scrollTop: number } {
+    const scroller = scrollerFor(element);
+
+    if (scroller === null) {
+      const top = element.getBoundingClientRect().top + window.scrollY;
+      window.scrollTo(0, Math.max(0, Math.round(top - window.innerHeight * SCROLL_FRACTION)));
+      return position();
+    }
+
+    scroller.setAttribute(SCROLLER, "");
+    const view = scroller.getBoundingClientRect();
+    const visible = Math.min(scroller.clientHeight, window.innerHeight);
+    const offset = element.getBoundingClientRect().top - view.top;
+    scroller.scrollTop = Math.max(
+      0,
+      Math.round(scroller.scrollTop + offset - visible * SCROLL_FRACTION),
+    );
+
+    // A scroller inside another scroller, or one the window has yet to reach:
+    // the browser knows how to walk every ancestor, and the fraction above is
+    // a nicety next to having the paragraph in the picture at all.
+    const rect = element.getBoundingClientRect();
+    if (rect.bottom <= 0 || rect.top >= window.innerHeight) {
+      element.scrollIntoView({ block: "center", inline: "nearest" });
+    }
+    return position();
+  }
+
+  /** Put the page back where the before shot was taken from. */
+  function restoreScroll(): void {
+    const scroller = document.querySelector<HTMLElement>(`[${SCROLLER}]`);
+    if (scroller && input.scrollTop !== undefined) scroller.scrollTop = input.scrollTop;
+    if (input.scrollY !== undefined) window.scrollTo(0, input.scrollY);
+  }
+
+  /**
+   * How far the edited copy runs past the bottom of what the shot will show:
+   * the window, or the scrolling element's own box when that ends higher,
+   * because copy below it is clipped rather than photographed.
+   */
   function overflowBy(element: HTMLElement): number {
     let bottom = element.getBoundingClientRect().bottom;
     for (const sibling of Array.from(document.querySelectorAll<HTMLElement>(`[${INSERTED}]`))) {
       bottom = Math.max(bottom, sibling.getBoundingClientRect().bottom);
     }
-    return Math.max(0, Math.round(bottom - window.innerHeight));
+    const scroller = document.querySelector<HTMLElement>(`[${SCROLLER}]`);
+    const floor = scroller
+      ? Math.min(window.innerHeight, scroller.getBoundingClientRect().bottom)
+      : window.innerHeight;
+    return Math.max(0, Math.round(bottom - floor));
   }
 
   const marked = document.querySelector<HTMLElement>(`[${MARKER}]`);
@@ -465,23 +538,27 @@ function stagePageEdit(input: StageInput): StageOutcome {
     for (const sibling of Array.from(document.querySelectorAll(`[${INSERTED}]`))) sibling.remove();
     delete store.__happeningsOriginal;
     marked.removeAttribute(MARKER);
-    return { status: "ok", scrollY: window.scrollY, overflowBy: 0 };
+    const where = position();
+    for (const scroller of Array.from(document.querySelectorAll(`[${SCROLLER}]`))) {
+      scroller.removeAttribute(SCROLLER);
+    }
+    return { status: "ok", ...where, overflowBy: 0 };
   }
 
   if (input.action === "apply") {
     if (!marked) return { status: "failed", reason: "the line was never located" };
     const problem = applyEdit(marked);
     if (problem !== null) return { status: "failed", reason: problem };
-    if (input.scrollY !== undefined) window.scrollTo(0, input.scrollY);
-    return { status: "ok", scrollY: window.scrollY, overflowBy: overflowBy(marked) };
+    restoreScroll();
+    return { status: "ok", ...position(), overflowBy: overflowBy(marked) };
   }
 
   const found = locate();
   if (found === "missing" || found === "split") return { status: found };
   found.setAttribute(MARKER, "");
-  const scrollY = place(found);
+  const where = place(found);
   hideOverlays(found);
-  return { status: "ok", scrollY, overflowBy: 0 };
+  return { status: "ok", ...where, overflowBy: 0 };
 }
 
 /**
@@ -685,6 +762,7 @@ export async function captureEdit(
         action: "apply",
         ...edit(plan),
         scrollY: located.scrollY,
+        scrollTop: located.scrollTop,
       });
       if (applied.status !== "ok") {
         return {
