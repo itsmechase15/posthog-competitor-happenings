@@ -50,6 +50,21 @@ const MARKETING_PAGE = `<!doctype html>
 </div></article></main>
 </body></html>`;
 
+/**
+ * The same page, but scrolling inside itself the way posthog.com does: the
+ * document is exactly one window tall and a `div` holds everything, so
+ * `window.scrollTo` moves nothing at all. The paragraph is parked ten screens
+ * down, which is roughly where the compare pages keep theirs.
+ */
+const SCROLLING_PAGE = MARKETING_PAGE.replace("<body>", '<body><div class="app-scroll-viewport">')
+  .replace("</body>", "</div></body>")
+  .replace(
+    "</style>",
+    `html, body { height: 100%; overflow: hidden; }
+  .app-scroll-viewport { height: 100%; overflow-y: scroll; }
+  main { padding-top: 9000px; }</style>`,
+  );
+
 const ref = (overrides: Partial<PostHogRef> = {}): PostHogRef => ({
   url: "https://posthog.com/compare/best-amplitude-alternatives",
   claim: CLAIM,
@@ -327,6 +342,68 @@ withBrowser("finding the line on the live page and putting the copy in", () => {
     expect(applied).toMatchObject({ status: "ok", scrollY: located.scrollY });
   });
 
+  /** Whether the paragraph the edit is on is somewhere in the window. */
+  const targetInWindow = (): Promise<boolean> =>
+    page.evaluate(() => {
+      const element = document.querySelector("#target");
+      if (!element) return false;
+      const rect = element.getBoundingClientRect();
+      return rect.bottom > 0 && rect.top < window.innerHeight;
+    });
+
+  /**
+   * posthog.com scrolls inside a `div` rather than scrolling the window, which
+   * left both shots taken at the top of the page: the edit was staged ten
+   * screens below the fold, and the pair came back as the same PNG twice with
+   * no mark in either.
+   */
+  it("scrolls the element the page scrolls in, not the window that does not move", async () => {
+    await load(SCROLLING_PAGE);
+    expect(await targetInWindow()).toBe(false);
+
+    const located = await stage(page);
+    if (located.status !== "ok") throw new Error(`the line was ${located.status}`);
+    expect(located.scrollTop).toBeGreaterThan(0);
+    expect(await targetInWindow()).toBe(true);
+  });
+
+  it("puts the copy in at the offset the before shot was taken from", async () => {
+    await load(SCROLLING_PAGE);
+    const located = await stage(page);
+    if (located.status !== "ok") throw new Error(`the line was ${located.status}`);
+
+    const applied = await stage(page, {
+      action: "apply",
+      scrollY: located.scrollY,
+      scrollTop: located.scrollTop,
+    });
+    expect(applied).toMatchObject({
+      status: "ok",
+      scrollY: located.scrollY,
+      scrollTop: located.scrollTop,
+    });
+    expect(await targetInWindow()).toBe(true);
+  });
+
+  /**
+   * Measured against the window, the copy on a page that scrolls inside itself
+   * overran by the ten screens above it, and the window grew to its cap for
+   * nothing.
+   */
+  it("measures the overflow of an edit on a page that scrolls inside itself", async () => {
+    await load(SCROLLING_PAGE);
+    const located = await stage(page);
+    if (located.status !== "ok") throw new Error(`the line was ${located.status}`);
+
+    const applied = await stage(page, {
+      action: "apply",
+      scrollY: located.scrollY,
+      scrollTop: located.scrollTop,
+    });
+    if (applied.status !== "ok") throw new Error(`the copy was ${applied.status}`);
+    expect(applied.overflowBy).toBe(0);
+  });
+
   it("hides a banner sitting on the paragraph, and keeps the sidebar that is not", async () => {
     await load(
       MARKETING_PAGE.replace(
@@ -506,6 +583,23 @@ withBrowser("photographing the page before and after", () => {
     expect(onReused).toBeGreaterThan(1_000);
     expect(onFresh).toBeGreaterThan(onReused);
     expect(await highlighted(reused.before)).toBe(0);
+  });
+
+  /**
+   * The whole pair, on the shape of page posthog.com actually serves. Two
+   * identical PNGs is what the fault looked like from the issue: a before and
+   * an after of the top of a page whose edit was ten screens further down.
+   */
+  it("photographs the edit on a page that scrolls inside itself", async () => {
+    status = 200;
+    body = SCROLLING_PAGE;
+    const result = await capture();
+
+    expect(result.status).toBe("captured");
+    if (result.status !== "captured") return;
+    expect(result.before.equals(result.after)).toBe(false);
+    expect(await highlighted(result.before)).toBe(0);
+    expect(await highlighted(result.after)).toBeGreaterThan(1_000);
   });
 
   it("says the line is missing when the live page has moved on", async () => {
